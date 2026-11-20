@@ -41,3 +41,9 @@ Open [http://localhost:5173](http://localhost:5173) to view the app locally.
 - `npm run build` — Build for production
 - `npm run preview` — Preview the production build locally
 - `npm run typecheck` — Check TypeScript types
+
+## Features
+
+- **Side-by-side teams** — each match card shows both teams with their score right under the team names, so it's easy to see who scored what.
+- **Add more rounds** — on the Schedule tab, use "Add more rounds" to extend an existing draw. New rounds are appended with fair rests as the main driver, and any scores already entered are kept.
+- **Installable app** — the app ships a web app manifest and service worker, so it can be installed to the home screen as a standalone app (not just a shortcut) and works offline once loaded.

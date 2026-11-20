@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { computeStandings, matchKey } from './standings';
 import { describeWindow, formatDuration } from './time';
+import { extendSchedule } from './scheduler';
 import type { Round, Tournament } from './types';
 
 interface TournamentViewProps {
@@ -13,6 +14,9 @@ type Tab = 'schedule' | 'standings';
 export function TournamentView({ tournament, onChange }: TournamentViewProps) {
   const [tab, setTab] = useState<Tab>('schedule');
   const [openScore, setOpenScore] = useState<string | null>(null);
+  const [addRoundCount, setAddRoundCount] = useState(1);
+  const [addRoundError, setAddRoundError] = useState<string | null>(null);
+  const [editingSide, setEditingSide] = useState<'a' | 'b' | null>(null);
   const names = tournament.playerNames;
   const standings = useMemo(() => computeStandings(tournament), [tournament]);
   const totalMinutes = tournament.rounds.length * tournament.minutesPerRound;
@@ -38,6 +42,33 @@ export function TournamentView({ tournament, onChange }: TournamentViewProps) {
     const scores = { ...tournament.scores };
     delete scores[matchKey(roundIndex, court)];
     onChange({ ...tournament, scores });
+  }
+
+  function handleAddRounds() {
+    const count = Math.max(1, Math.floor(Number(addRoundCount) || 1));
+    try {
+      const nextRounds = extendSchedule({
+        rounds: tournament.rounds,
+        players: names.length,
+        courts: tournament.courts,
+        addRounds: count,
+      });
+      onChange({
+        ...tournament,
+        rounds: nextRounds,
+      });
+      setAddRoundError(null);
+    } catch (caught) {
+      setAddRoundError(caught instanceof Error ? caught.message : 'Could not add rounds.');
+    }
+  }
+
+  function pickScore(side: 'a' | 'b', value: number, roundIndex: number, court: number) {
+    const a = side === 'a' ? value : tournament.maxScore - value;
+    const b = side === 'b' ? value : tournament.maxScore - value;
+    setScore(roundIndex, court, a, b);
+    setOpenScore(null);
+    setEditingSide(null);
   }
 
   return (
@@ -105,6 +136,38 @@ export function TournamentView({ tournament, onChange }: TournamentViewProps) {
         </p>
       )}
 
+      <section className="add-rounds">
+        <div className="field">
+          <span className="field-label">Add more rounds</span>
+          <div className="row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))' }}>
+            <div className="field">
+              <span className="field-label">Rounds to add</span>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={addRoundCount}
+                onChange={(event) =>
+                  setAddRoundCount(Math.max(1, Math.floor(Number(event.target.value) || 1)))
+                }
+              />
+              <span className="field-hint">
+                Keeps existing scores and extends the schedule with fair rests.
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleAddRounds}
+              style={{ gridColumn: '1 / -1', marginTop: 6 }}
+            >
+              Add round{addRoundCount > 1 ? 's' : ''}
+            </button>
+          </div>
+          {addRoundError && <p className="error">{addRoundError}</p>}
+        </div>
+      </section>
+
       <div className="tabs" role="tablist" aria-label="Tournament views">
         <button
           type="button"
@@ -146,13 +209,22 @@ export function TournamentView({ tournament, onChange }: TournamentViewProps) {
                 const isOpen = openScore === key;
 
                 return (
-                  <div className="match-block" key={match.court}>
+                  <div className="match-card" key={match.court}>
                     <div className="match">
                       <span className="court">Court {match.court}</span>
                       <div className="team team-a">
-                        <span>{nameFor(match.teamA[0])}</span>
-                        <span className="amp">&amp;</span>
-                        <span>{nameFor(match.teamA[1])}</span>
+                        <div className="team-names">
+                          <span>{nameFor(match.teamA[0])}</span>
+                          <span className="amp">&amp;</span>
+                          <span>{nameFor(match.teamA[1])}</span>
+                        </div>
+                        <div className="team-score">
+                          {score.a !== null ? (
+                            score.a
+                          ) : (
+                            <span className="unset">—</span>
+                          )}
+                        </div>
                       </div>
                       <button
                         type="button"
@@ -168,35 +240,85 @@ export function TournamentView({ tournament, onChange }: TournamentViewProps) {
                         {complete ? `${score.a} – ${score.b}` : 'Enter score'}
                       </button>
                       <div className="team team-b">
-                        <span>{nameFor(match.teamB[0])}</span>
-                        <span className="amp">&amp;</span>
-                        <span>{nameFor(match.teamB[1])}</span>
+                        <div className="team-names">
+                          <span>{nameFor(match.teamB[0])}</span>
+                          <span className="amp">&amp;</span>
+                          <span>{nameFor(match.teamB[1])}</span>
+                        </div>
+                        <div className="team-score">
+                          {score.b !== null ? (
+                            score.b
+                          ) : (
+                            <span className="unset">—</span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
                     {isOpen && (
                       <div className="score-picker">
                         <p className="score-picker-label">
-                          Pick the final score &mdash; {tournament.maxScore} points in total
+                          Pick a score — both teams&rsquo; points add up to {tournament.maxScore}
                         </p>
-                        <div className="score-options">
-                          {scoreOptions(tournament.maxScore).map(([a, b]) => (
+                        <div className="score-vs">
+                          <div className="score-side side-a">
                             <button
-                              key={`${a}-${b}`}
                               type="button"
-                              className={`score-option${
-                                score.a === a && score.b === b ? ' selected' : ''
-                              }`}
-                              aria-label={`Round ${roundIndex + 1}, court ${match.court}: ${a} to ${b}`}
-                              onClick={() => {
-                                setScore(roundIndex, match.court, a, b);
-                                setOpenScore(null);
-                              }}
+                              className={`score-side-value${editingSide === 'a' ? ' editing' : ''}`}
+                              aria-label={`Team A score: ${score.a ?? 'not set'}`}
+                              onClick={() => setEditingSide(editingSide === 'a' ? null : 'a')}
                             >
-                              {a}–{b}
+                              {score.a ?? '—'}
                             </button>
-                          ))}
+                            {editingSide === 'a' && (
+                              <div className="score-options">
+                                {scoreOptions(tournament.maxScore).map((value) => (
+                                  <button
+                                    key={value}
+                                    type="button"
+                                    className="score-option"
+                                    onClick={() =>
+                                      pickScore('a', value, roundIndex, match.court)
+                                    }
+                                  >
+                                    {value}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                          <span className="score-vs-text">VS</span>
+                          <div className="score-side side-b">
+                            <button
+                              type="button"
+                              className={`score-side-value${editingSide === 'b' ? ' editing' : ''}`}
+                              aria-label={`Team B score: ${score.b ?? 'not set'}`}
+                              onClick={() => setEditingSide(editingSide === 'b' ? null : 'b')}
+                            >
+                              {score.b ?? '—'}
+                            </button>
+                            {editingSide === 'b' && (
+                              <div className="score-options">
+                                {scoreOptions(tournament.maxScore).map((value) => (
+                                  <button
+                                    key={value}
+                                    type="button"
+                                    className="score-option"
+                                    onClick={() =>
+                                      pickScore('b', value, roundIndex, match.court)
+                                    }
+                                  >
+                                    {value}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
                         </div>
+                        <p className="score-hint">
+                          Tap one side&rsquo;s score, pick a value, and the other side is set
+                          automatically to reach {tournament.maxScore} in total.
+                        </p>
                         {complete && (
                           <button
                             type="button"
@@ -204,6 +326,7 @@ export function TournamentView({ tournament, onChange }: TournamentViewProps) {
                             onClick={() => {
                               clearScore(roundIndex, match.court);
                               setOpenScore(null);
+                              setEditingSide(null);
                             }}
                           >
                             Clear score
@@ -256,9 +379,9 @@ export function TournamentView({ tournament, onChange }: TournamentViewProps) {
   );
 }
 
-function scoreOptions(maxScore: number): Array<[number, number]> {
+function scoreOptions(maxScore: number): number[] {
   const total = Math.max(0, Math.floor(maxScore));
-  return Array.from({ length: total + 1 }, (_, index) => [total - index, index] as [number, number]);
+  return Array.from({ length: total + 1 }, (_, index) => index);
 }
 
 function countRepeatPairings(rounds: Round[]): number {

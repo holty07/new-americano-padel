@@ -8,3 +8,11 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </StrictMode>,
 );
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').catch((error) => {
+    // Service worker registration can fail (e.g. insecure context); the app
+    // still works without it, it just won't install offline.
+    console.warn('Service worker registration failed:', error);
+  });
+}

@@ -13,6 +13,13 @@ export interface ScheduleSummary {
   restingPerRound: number;
 }
 
+export interface ExtendScheduleRequest {
+  rounds: Round[];
+  players: number;
+  courts: number;
+  addRounds?: number;
+}
+
 export interface Schedule extends ScheduleSummary {
   rounds: Round[];
   restCounts: number[];
@@ -125,6 +132,249 @@ export function buildSchedule({
     uncoveredPairs,
     estimatedMinutes: rounds.length * Math.max(1, minutesPerRound),
   };
+}
+
+/**
+ * Append extra rounds to an existing schedule while keeping rest as fair as
+ * possible. Every new round is built with the same "players who rested last /
+ * who owe partners / who played least" greedy heuristic, then the whole
+ * extended schedule is reordered to push back-to-back rests apart.
+ *
+ * @param addRounds how many rounds to append (defaults to 1)
+ */
+export function extendSchedule({
+  rounds: existing,
+  players,
+  courts,
+  addRounds = 1,
+}: ExtendScheduleRequest): Round[] {
+  const n = Math.floor(players);
+  const c = Math.floor(courts);
+
+  if (n < 4) throw new Error('An Americano needs at least 4 players.');
+  if (c < 1) throw new Error('Add at least one court.');
+  if (addRounds < 1) throw new Error('Add at least one round.');
+
+  const matchesPerRound = Math.min(c, Math.floor(n / 4));
+  if (matchesPerRound === 0) throw new Error('Not enough players to fill a court.');
+  const pairsPerRound = matchesPerRound * 2;
+
+  // Existing rounds are kept exactly as they are: their matches, courts and
+  // resting players must not move, because entered scores are keyed by
+  // (round index, court). Only new rounds are appended.
+  const existingRounds = existing.map((round) => ({
+    matches: [...round.matches],
+    resting: [...round.resting],
+  }));
+
+  const newRounds = extendGreedy(n, pairsPerRound, existingRounds, addRounds);
+  const finalizedNew = finalizeRounds(newRounds);
+
+  // Compute resting for the new rounds only (existing rounds already have it).
+  for (const round of finalizedNew) {
+    if (round.resting.length === 0) {
+      computeRests([round], n);
+    }
+  }
+
+  return [...existingRounds, ...finalizedNew];
+}
+
+/**
+ * Greedily append `extraRounds` rounds after the existing ones. New rounds
+ * prioritise players who rested in the previous round, who still owe partners
+ * they haven't partnered, and who have played the fewest appearances so far.
+ * Duplicates are allowed only when a leftover pair cannot be matched with any
+ * other fresh pair.
+ */
+function extendGreedy(
+  n: number,
+  pairsPerRound: number,
+  existing: Round[],
+  extraRounds: number,
+): Round[] {
+  const rounds: Round[] = existing.map((round) => ({
+    matches: [...round.matches],
+    resting: [...round.resting],
+  }));
+
+  const partnerCount = new Array<number>(n).fill(0);
+  const remaining: boolean[][] = Array.from({ length: n }, () => new Array<boolean>(n).fill(false));
+  let pairsLeft = 0;
+
+  for (let a = 0; a < n; a += 1) {
+    for (let b = a + 1; b < n; b += 1) {
+      remaining[a][b] = true;
+      remaining[b][a] = true;
+      partnerCount[a] += 1;
+      partnerCount[b] += 1;
+      pairsLeft += 1;
+    }
+  }
+
+  // Remove partnerships already played in the existing rounds.
+  for (const round of existing) {
+    for (const match of round.matches) {
+      for (const team of [match.teamA, match.teamB]) {
+        const [a, b] = team;
+        remaining[a][b] = false;
+        remaining[b][a] = false;
+        partnerCount[a] -= 1;
+        partnerCount[b] -= 1;
+        pairsLeft -= 1;
+      }
+    }
+  }
+
+  const opponentCount: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
+  const lastPartneredRound: number[][] = Array.from({ length: n }, () =>
+    new Array<number>(n).fill(-1),
+  );
+  const appearances = new Array<number>(n).fill(0);
+  const restCounts = new Array<number>(n).fill(0);
+  const restedLast = new Array<boolean>(n).fill(false);
+
+  // Seed appearance/rest counters from the existing rounds so new rounds
+  // continue fairly from where the schedule left off.
+  existing.forEach((round, roundIndex) => {
+    const playing = new Set<number>();
+    for (const match of round.matches) {
+      for (const player of match.teamA) playing.add(player);
+      for (const player of match.teamB) playing.add(player);
+    }
+    for (const player of playing) appearances[player] += 1;
+    for (let p = 0; p < n; p += 1) {
+      const rests = !playing.has(p);
+      if (rests) restCounts[p] += 1;
+      restedLast[p] = rests;
+    }
+    for (const match of round.matches) {
+      for (const team of [match.teamA, match.teamB]) {
+        const [a, b] = team;
+        lastPartneredRound[a][b] = roundIndex;
+        lastPartneredRound[b][a] = roundIndex;
+      }
+    }
+  });
+
+  const random = mulberry32(Date.now());
+
+  for (let r = 0; r < extraRounds; r += 1) {
+    const roundIndex = rounds.length;
+
+    const urgency = new Array<number>(n);
+    for (let p = 0; p < n; p += 1) {
+      urgency[p] =
+        partnerCount[p] * 6 +
+        (existing.length + extraRounds - appearances[p]) * 3 -
+        restCounts[p] * 4 +
+        (restedLast[p] ? 5 : 0) +
+        random() * 2;
+    }
+
+    const used = new Array<boolean>(n).fill(false);
+    const selected: Array<[number, number]> = [];
+
+    while (selected.length < pairsPerRound) {
+      let chosenP = -1;
+      let chosenQ = -1;
+      let chosenScore = -Infinity;
+
+      for (let p = 0; p < n; p += 1) {
+        if (used[p] || partnerCount[p] === 0) continue;
+
+        let bestQ = -1;
+        let bestQScore = -Infinity;
+        for (let q = 0; q < n; q += 1) {
+          if (q === p || used[q] || !remaining[p][q]) continue;
+          const score = urgency[q] + urgency[p] * 0.5 - opponentCount[p][q] * 1.2 + random();
+          if (score > bestQScore) {
+            bestQScore = score;
+            bestQ = q;
+          }
+        }
+
+        if (bestQ === -1) continue;
+        if (bestQScore > chosenScore) {
+          chosenScore = bestQScore;
+          chosenP = p;
+          chosenQ = bestQ;
+        }
+      }
+
+      if (chosenP === -1) break;
+      used[chosenP] = true;
+      used[chosenQ] = true;
+      selected.push([chosenP, chosenQ]);
+    }
+
+    if (selected.length % 2 === 1) selected.pop();
+    if (selected.length < 2) break;
+
+    let unique = selected;
+    const duplicatePairs: Array<[number, number]> = [];
+
+    if (unique.length === 0) {
+      break;
+    }
+
+    // If an odd partnership is left, pair it with the least-busy fresh pair to
+    // force one duplicate rather than drop a whole court's worth of play.
+    if (unique.length % 2 === 1) {
+      const leftover = unique[unique.length - 1];
+      const duplicate = pickDuplicatePair(
+        n,
+        leftover,
+        appearances,
+        restedLast,
+        lastPartneredRound,
+        random,
+      );
+      if (duplicate) {
+        duplicatePairs.push(duplicate);
+      }
+      unique = unique.slice(0, -1);
+    }
+
+    const allPairs = [...unique, ...duplicatePairs];
+    const matches = groupIntoMatches(allPairs, opponentCount, random);
+
+    const playing = new Set<number>();
+    for (const match of matches) {
+      for (const player of match.teamA) playing.add(player);
+      for (const player of match.teamB) playing.add(player);
+    }
+
+    const resting: number[] = [];
+    for (let p = 0; p < n; p += 1) {
+      const rests = !playing.has(p);
+      if (rests) {
+        restCounts[p] += 1;
+        resting.push(p);
+      }
+      restedLast[p] = rests;
+    }
+
+    for (const match of matches) {
+      for (const team of [match.teamA, match.teamB]) {
+        const [a, b] = team;
+        lastPartneredRound[a][b] = roundIndex;
+        lastPartneredRound[b][a] = roundIndex;
+      }
+    }
+
+    for (const [a, b] of unique) {
+      remaining[a][b] = false;
+      remaining[b][a] = false;
+      partnerCount[a] -= 1;
+      partnerCount[b] -= 1;
+      pairsLeft -= 1;
+    }
+
+    rounds.push({ matches, resting });
+  }
+
+  return rounds;
 }
 
 function isBetter(candidate: Attempt, current: Attempt): boolean {
