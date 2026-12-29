@@ -1,4 +1,4 @@
-import { buildSchedule } from '../src/scheduler.ts';
+import { buildSchedule, extendSchedule } from '../src/scheduler.ts';
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message);
@@ -125,6 +125,49 @@ for (const sampleCase of [
       .join('  ');
     console.log(`R${index + 1}: ${matches} | rest ${round.resting.join(',') || '-'}`);
   });
+}
+
+// Added rounds: old rounds untouched, fair rests, mostly high + low teams.
+for (const { players, courts } of cases) {
+  try {
+    const { rounds, restSpread } = buildSchedule({ players, courts });
+    const before = JSON.stringify(rounds);
+    // Player 0 is the strongest, the last player the weakest.
+    const strengths = Array.from({ length: players }, (_, player) => players - player);
+    const extended = extendSchedule({ rounds, players, courts, addRounds: 3, strengths });
+    const added = extended.slice(rounds.length);
+
+    assert(JSON.stringify(extended.slice(0, rounds.length)) === before, 'existing rounds changed');
+    assert(added.length === 3, `added ${added.length} rounds, expected 3`);
+
+    let mixed = 0;
+    let teams = 0;
+    for (const round of added) {
+      const playing = round.matches.flatMap((match) => [...match.teamA, ...match.teamB]);
+      assert(round.matches.length === Math.min(courts, Math.floor(players / 4)), 'left a court empty');
+      assert(new Set([...playing, ...round.resting]).size === players, 'added round loses a player');
+      assert(playing.length + round.resting.length === players, 'added round repeats a player');
+
+      const high = new Set(playing.sort((a, b) => a - b).slice(0, playing.length / 2));
+      for (const [a, b] of round.matches.flatMap((match) => [match.teamA, match.teamB])) {
+        teams += 1;
+        if (high.has(a) !== high.has(b)) mixed += 1;
+      }
+    }
+    assert(mixed / teams >= 0.6, `only ${mixed} of ${teams} added teams are high + low`);
+
+    const rests = strengths.map((_, player) => extended.filter((r) => r.resting.includes(player)).length);
+    const spread = Math.max(...rests) - Math.min(...rests);
+    assert(spread <= Math.max(1, restSpread), `added rounds widened rest spread to ${spread}`);
+
+    assert(
+      extendSchedule({ rounds, players, courts }).length === rounds.length + 1,
+      'cannot add a round without scores',
+    );
+  } catch (error) {
+    failures += 1;
+    console.log(`FAIL extend ${players}p/${courts}c: ${(error as Error).message}`);
+  }
 }
 
 console.log(`\n${cases.length} configurations checked in ${Date.now() - started} ms, ${failures} failures`);

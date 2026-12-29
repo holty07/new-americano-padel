@@ -18,6 +18,8 @@ export interface ExtendScheduleRequest {
   players: number;
   courts: number;
   addRounds?: number;
+  /** Per player, higher is stronger (e.g. average points per game). */
+  strengths?: number[];
 }
 
 export interface Schedule extends ScheduleSummary {
@@ -135,18 +137,19 @@ export function buildSchedule({
 }
 
 /**
- * Append extra rounds to an existing schedule while keeping rest as fair as
- * possible. Every new round is built with the same "players who rested last /
- * who owe partners / who played least" greedy heuristic, then the whole
- * extended schedule is reordered to push back-to-back rests apart.
+ * Append extra rounds to an existing schedule. Rests stay fair first; then the
+ * players on court are seated to mostly pair a stronger player with a weaker
+ * one, against an evenly matched team, without wearing out the same partners
+ * and opponents.
  *
- * @param addRounds how many rounds to append (defaults to 1)
+ * Existing rounds are returned untouched: scores are keyed by (round, court).
  */
 export function extendSchedule({
   rounds: existing,
   players,
   courts,
   addRounds = 1,
+  strengths = [],
 }: ExtendScheduleRequest): Round[] {
   const n = Math.floor(players);
   const c = Math.floor(courts);
@@ -155,226 +158,135 @@ export function extendSchedule({
   if (c < 1) throw new Error('Add at least one court.');
   if (addRounds < 1) throw new Error('Add at least one round.');
 
-  const matchesPerRound = Math.min(c, Math.floor(n / 4));
-  if (matchesPerRound === 0) throw new Error('Not enough players to fill a court.');
-  const pairsPerRound = matchesPerRound * 2;
-
-  // Existing rounds are kept exactly as they are: their matches, courts and
-  // resting players must not move, because entered scores are keyed by
-  // (round index, court). Only new rounds are appended.
-  const existingRounds = existing.map((round) => ({
-    matches: [...round.matches],
-    resting: [...round.resting],
-  }));
-
-  const newRounds = extendGreedy(n, pairsPerRound, existingRounds, addRounds);
-  const finalizedNew = finalizeRounds(newRounds);
-
-  // Compute resting for the new rounds only (existing rounds already have it).
-  for (const round of finalizedNew) {
-    if (round.resting.length === 0) {
-      computeRests([round], n);
-    }
-  }
-
-  return [...existingRounds, ...finalizedNew];
-}
-
-/**
- * Greedily append `extraRounds` rounds after the existing ones. New rounds
- * prioritise players who rested in the previous round, who still owe partners
- * they haven't partnered, and who have played the fewest appearances so far.
- * Duplicates are allowed only when a leftover pair cannot be matched with any
- * other fresh pair.
- */
-function extendGreedy(
-  n: number,
-  pairsPerRound: number,
-  existing: Round[],
-  extraRounds: number,
-): Round[] {
-  const rounds: Round[] = existing.map((round) => ({
-    matches: [...round.matches],
-    resting: [...round.resting],
-  }));
-
-  const partnerCount = new Array<number>(n).fill(0);
-  const remaining: boolean[][] = Array.from({ length: n }, () => new Array<boolean>(n).fill(false));
-  let pairsLeft = 0;
-
-  for (let a = 0; a < n; a += 1) {
-    for (let b = a + 1; b < n; b += 1) {
-      remaining[a][b] = true;
-      remaining[b][a] = true;
-      partnerCount[a] += 1;
-      partnerCount[b] += 1;
-      pairsLeft += 1;
-    }
-  }
-
-  // Remove partnerships already played in the existing rounds.
-  for (const round of existing) {
-    for (const match of round.matches) {
-      for (const team of [match.teamA, match.teamB]) {
-        const [a, b] = team;
-        remaining[a][b] = false;
-        remaining[b][a] = false;
-        partnerCount[a] -= 1;
-        partnerCount[b] -= 1;
-        pairsLeft -= 1;
-      }
-    }
-  }
-
-  const opponentCount: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
-  const lastPartneredRound: number[][] = Array.from({ length: n }, () =>
-    new Array<number>(n).fill(-1),
-  );
-  const appearances = new Array<number>(n).fill(0);
+  const seatCount = Math.min(c, Math.floor(n / 4)) * 4;
+  const table = () => Array.from({ length: n }, () => new Array<number>(n).fill(0));
+  const partnered = table();
+  const opposed = table();
   const restCounts = new Array<number>(n).fill(0);
-  const restedLast = new Array<boolean>(n).fill(false);
+  let last: Round | undefined;
 
-  // Seed appearance/rest counters from the existing rounds so new rounds
-  // continue fairly from where the schedule left off.
-  existing.forEach((round, roundIndex) => {
-    const playing = new Set<number>();
-    for (const match of round.matches) {
-      for (const player of match.teamA) playing.add(player);
-      for (const player of match.teamB) playing.add(player);
-    }
-    for (const player of playing) appearances[player] += 1;
-    for (let p = 0; p < n; p += 1) {
-      const rests = !playing.has(p);
-      if (rests) restCounts[p] += 1;
-      restedLast[p] = rests;
-    }
-    for (const match of round.matches) {
-      for (const team of [match.teamA, match.teamB]) {
-        const [a, b] = team;
-        lastPartneredRound[a][b] = roundIndex;
-        lastPartneredRound[b][a] = roundIndex;
+  const record = (round: Round) => {
+    for (const { teamA, teamB } of round.matches) {
+      for (const [a, b] of [teamA, teamB]) {
+        partnered[a][b] += 1;
+        partnered[b][a] += 1;
       }
-    }
-  });
-
-  const random = mulberry32(Date.now());
-
-  for (let r = 0; r < extraRounds; r += 1) {
-    const roundIndex = rounds.length;
-
-    const urgency = new Array<number>(n);
-    for (let p = 0; p < n; p += 1) {
-      urgency[p] =
-        partnerCount[p] * 6 +
-        (existing.length + extraRounds - appearances[p]) * 3 -
-        restCounts[p] * 4 +
-        (restedLast[p] ? 5 : 0) +
-        random() * 2;
-    }
-
-    const used = new Array<boolean>(n).fill(false);
-    const selected: Array<[number, number]> = [];
-
-    while (selected.length < pairsPerRound) {
-      let chosenP = -1;
-      let chosenQ = -1;
-      let chosenScore = -Infinity;
-
-      for (let p = 0; p < n; p += 1) {
-        if (used[p] || partnerCount[p] === 0) continue;
-
-        let bestQ = -1;
-        let bestQScore = -Infinity;
-        for (let q = 0; q < n; q += 1) {
-          if (q === p || used[q] || !remaining[p][q]) continue;
-          const score = urgency[q] + urgency[p] * 0.5 - opponentCount[p][q] * 1.2 + random();
-          if (score > bestQScore) {
-            bestQScore = score;
-            bestQ = q;
-          }
-        }
-
-        if (bestQ === -1) continue;
-        if (bestQScore > chosenScore) {
-          chosenScore = bestQScore;
-          chosenP = p;
-          chosenQ = bestQ;
+      for (const a of teamA) {
+        for (const b of teamB) {
+          opposed[a][b] += 1;
+          opposed[b][a] += 1;
         }
       }
+    }
+    for (const player of round.resting) restCounts[player] += 1;
+    last = round;
+  };
+  existing.forEach(record);
 
-      if (chosenP === -1) break;
-      used[chosenP] = true;
-      used[chosenQ] = true;
-      selected.push([chosenP, chosenQ]);
+  const strength = Array.from({ length: n }, (_, p) => strengths[p] ?? 0);
+  const rounds = [...existing];
+
+  for (let r = 0; r < addRounds; r += 1) {
+    // Fewest rests so far sits out first, avoiding back-to-back rests on ties.
+    const order = Array.from({ length: n }, (_, p) => p);
+    shuffle(order, Math.random);
+    const restedLast = new Set(last?.resting);
+    order.sort(
+      (a, b) => restCounts[a] - restCounts[b] || Number(restedLast.has(a)) - Number(restedLast.has(b)),
+    );
+    const resting = order.slice(0, n - seatCount).sort((a, b) => a - b);
+    const playing = order.slice(n - seatCount);
+
+    // Rank among those on court, 0 (weakest) to 1 (strongest). Tied players share
+    // the midpoint, so with no scores everyone is equal and only variety matters.
+    const rank: number[] = [];
+    for (const p of playing) {
+      const below = playing.filter((q) => strength[q] < strength[p]).length;
+      const tied = playing.filter((q) => strength[q] === strength[p]).length - 1;
+      rank[p] = (below + tied / 2) / (seatCount - 1);
     }
 
-    if (selected.length % 2 === 1) selected.pop();
-    if (selected.length < 2) break;
+    const teamsLast = new Set(last?.matches.flatMap((m) => [m.teamA, m.teamB]).map(teamKey));
 
-    let unique = selected;
-    const duplicatePairs: Array<[number, number]> = [];
-
-    if (unique.length === 0) {
-      break;
-    }
-
-    // If an odd partnership is left, pair it with the least-busy fresh pair to
-    // force one duplicate rather than drop a whole court's worth of play.
-    if (unique.length % 2 === 1) {
-      const leftover = unique[unique.length - 1];
-      const duplicate = pickDuplicatePair(
-        n,
-        leftover,
-        appearances,
-        restedLast,
-        lastPartneredRound,
-        random,
+    // Lower is better. Ranks average 0.5, so an ideal team adds up to 1: that is
+    // what puts high with low and evens out both sides of the net.
+    const matchCost = (seats: number[], at: number): number => {
+      const [a, b, x, y] = seats.slice(at, at + 4);
+      const offA = rank[a] + rank[b] - 1;
+      const offB = rank[x] + rank[y] - 1;
+      const repeatsLast = Number(teamsLast.has(teamKey([a, b]))) + Number(teamsLast.has(teamKey([x, y])));
+      return (
+        BALANCE_WEIGHT * (offA ** 2 + offB ** 2) +
+        PARTNER_WEIGHT * (partnered[a][b] ** 2 + partnered[x][y] ** 2 + repeatsLast) +
+        OPPONENT_WEIGHT *
+          (opposed[a][x] ** 2 + opposed[a][y] ** 2 + opposed[b][x] ** 2 + opposed[b][y] ** 2)
       );
-      if (duplicate) {
-        duplicatePairs.push(duplicate);
-      }
-      unique = unique.slice(0, -1);
+    };
+
+    const seats = bestSeating(playing, matchCost);
+    const matches: Match[] = [];
+    for (let i = 0; i < seatCount; i += 4) {
+      const [a, b, x, y] = seats.slice(i, i + 4);
+      matches.push({ court: matches.length + 1, teamA: [a, b], teamB: [x, y] });
     }
 
-    const allPairs = [...unique, ...duplicatePairs];
-    const matches = groupIntoMatches(allPairs, opponentCount, random);
-
-    const playing = new Set<number>();
-    for (const match of matches) {
-      for (const player of match.teamA) playing.add(player);
-      for (const player of match.teamB) playing.add(player);
-    }
-
-    const resting: number[] = [];
-    for (let p = 0; p < n; p += 1) {
-      const rests = !playing.has(p);
-      if (rests) {
-        restCounts[p] += 1;
-        resting.push(p);
-      }
-      restedLast[p] = rests;
-    }
-
-    for (const match of matches) {
-      for (const team of [match.teamA, match.teamB]) {
-        const [a, b] = team;
-        lastPartneredRound[a][b] = roundIndex;
-        lastPartneredRound[b][a] = roundIndex;
-      }
-    }
-
-    for (const [a, b] of unique) {
-      remaining[a][b] = false;
-      remaining[b][a] = false;
-      partnerCount[a] -= 1;
-      partnerCount[b] -= 1;
-      pairsLeft -= 1;
-    }
-
-    rounds.push({ matches, resting });
+    const round = { matches, resting };
+    record(round);
+    rounds.push(round);
   }
 
   return rounds;
+}
+
+// Relative pull of each goal when seating an added round. Raise BALANCE_WEIGHT
+// for stricter high/low teams, PARTNER_WEIGHT for more partner variety.
+const BALANCE_WEIGHT = 20;
+const PARTNER_WEIGHT = 1;
+const OPPONENT_WEIGHT = 0.1;
+
+function teamKey([a, b]: [number, number]): string {
+  return a < b ? `${a}-${b}` : `${b}-${a}`;
+}
+
+/**
+ * Seats are read in fours: [teamA, teamA, teamB, teamB]. Swap players between
+ * seats while that lowers the total cost, from several random starts.
+ */
+function bestSeating(
+  players: number[],
+  matchCost: (seats: number[], at: number) => number,
+): number[] {
+  let best = players;
+  let bestCost = Infinity;
+
+  for (let start = 0; start < 40; start += 1) {
+    const seats = players.slice();
+    shuffle(seats, Math.random);
+
+    for (let improved = true; improved; ) {
+      improved = false;
+      for (let i = 0; i < seats.length; i += 1) {
+        for (let j = i + 1; j < seats.length; j += 1) {
+          const atI = i - (i % 4);
+          const atJ = j - (j % 4);
+          const cost = () => matchCost(seats, atI) + (atI === atJ ? 0 : matchCost(seats, atJ));
+          const before = cost();
+          [seats[i], seats[j]] = [seats[j], seats[i]];
+          if (cost() < before - 1e-9) improved = true;
+          else [seats[i], seats[j]] = [seats[j], seats[i]];
+        }
+      }
+    }
+
+    let total = 0;
+    for (let at = 0; at < seats.length; at += 4) total += matchCost(seats, at);
+    if (total < bestCost) {
+      bestCost = total;
+      best = seats;
+    }
+  }
+
+  return best;
 }
 
 function isBetter(candidate: Attempt, current: Attempt): boolean {
