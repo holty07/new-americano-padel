@@ -45,5 +45,5 @@ Open [http://localhost:5173](http://localhost:5173) to view the app locally.
 ## Features
 
 - **Side-by-side teams** — each match card shows both teams with their score right under the team names, so it's easy to see who scored what.
-- **Add more rounds** — on the Schedule tab, use "Add more rounds" to extend an existing draw. New rounds are appended with fair rests as the main driver, and any scores already entered are kept.
+- **Add more rounds** — on the Schedule tab, use "Add more rounds" to extend an existing draw. Rests stay fair first, then teams mostly pair a higher-ranked player with a lower-ranked one (by average points per game so far) against an evenly matched team, while varying partners and opponents. Scores already entered are kept. Add rounds one at a time to use the latest rankings for each.
 - **Installable app** — the app ships a web app manifest and service worker, so it can be installed to the home screen as a standalone app (not just a shortcut) and works offline once loaded.

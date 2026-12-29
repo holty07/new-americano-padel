@@ -46,12 +46,19 @@ export function TournamentView({ tournament, onChange }: TournamentViewProps) {
 
   function handleAddRounds() {
     const count = Math.max(1, Math.floor(Number(addRoundCount) || 1));
+    // Average per game, not total, so players who have rested more aren't ranked too low.
+    const strengths = new Array<number>(names.length).fill(tournament.maxScore / 2);
+    for (const row of standings) {
+      if (row.played > 0) strengths[row.index] = row.points / row.played;
+    }
+
     try {
       const nextRounds = extendSchedule({
         rounds: tournament.rounds,
         players: names.length,
         courts: tournament.courts,
         addRounds: count,
+        strengths,
       });
       onChange({
         ...tournament,
@@ -110,8 +117,8 @@ export function TournamentView({ tournament, onChange }: TournamentViewProps) {
       {partnershipRepeats > 0 && (
         <p className="notice notice-soft">
           Every player partners everyone else at least once. {partnershipRepeats} pairing
-          {partnershipRepeats === 1 ? '' : 's'} had to repeat to complete a match &mdash; an odd number
-          of partnerships cannot be split into four-player games.
+          {partnershipRepeats === 1 ? ' repeats' : 's repeat'}, either to complete a four-player match
+          or in added rounds.
         </p>
       )}
 
@@ -152,7 +159,8 @@ export function TournamentView({ tournament, onChange }: TournamentViewProps) {
                 }
               />
               <span className="field-hint">
-                Keeps existing scores and extends the schedule with fair rests.
+                Mostly teams a higher-ranked player with a lower-ranked one, using scores so far.
+                Existing scores are kept.
               </span>
             </div>
             <button
